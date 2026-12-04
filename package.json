@@ -1,0 +1,28 @@
+{
+  "name": "aegisops",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AegisOps: Autonomous SRE Incident Response & Verified Remediation Agent on TrueForge",
+  "type": "module",
+  "workspaces": [
+    "apps/cli",
+    "apps/web"
+  ],
+  "scripts": {
+    "bootstrap": "node scripts/bootstrap_trueforge.mjs",
+    "demo": "npm --workspace=apps/cli run demo",
+    "demo:repeat": "npm --workspace=apps/cli run demo:repeat",
+    "web": "npm --workspace=apps/web run dev",
+    "web:build": "npm --workspace=apps/web run build"
+  },
+  "dependencies": {
+    "@truefoundry/trueforge-sdk": "^0.188.0"
+  },
+  "overrides": {
+    "zustand": "^5.0.15"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

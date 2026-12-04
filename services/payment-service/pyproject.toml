@@ -1,0 +1,12 @@
+[project]
+name = "payment-service"
+version = "1.4.0"
+description = "Synthetic payment & tax calculation service for AegisOps SRE incident demos"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
