@@ -1,0 +1,17 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN groupadd -g 10001 verifier \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin verifier \
+    && pip install --no-cache-dir "pytest>=8.0,<10" "pydantic>=2.7,<3"
+
+RUN mkdir -p /workspace /tmp/work \
+    && chown -R verifier:verifier /workspace /tmp/work
+
+USER 10001:10001
+WORKDIR /workspace
+
+CMD ["python", "-m", "pytest", "-v"]

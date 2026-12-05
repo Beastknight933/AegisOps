@@ -15,8 +15,13 @@ import time
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+import httpx
 import pytest
 import uvicorn
+
+from aegisops.core.config import Settings
+from aegisops.core.exceptions import ApprovalRequiredError
+from aegisops.core.security import ApprovalTokenSigner
 
 from mcp_servers.common import compute_patch_sha256, validate_commit_sha, validate_service_name
 from mcp_servers.git_deploy_mcp.server import (
@@ -56,7 +61,10 @@ def test_input_validation_rejects_traversal_and_flags() -> None:
         validate_commit_sha("HEAD; rm -rf /")
 
 
-def test_end_to_end_forensics_hotfix_gate_and_rollback(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_end_to_end_forensics_hotfix_gate_and_rollback(tmp_path: Path) -> None:
+    cfg = Settings(aegisops_env="test")
+    signer = ApprovalTokenSigner(cfg)
     info = init_demo_repo(reset=True)
     good_sha = str(info["good_baseline_sha"])
 
@@ -133,9 +141,19 @@ def test_b2b_tax_exempt_invoice_does_not_divide_by_zero():
     assert blast["changed_files"] == ["src/payment_service/tax_calculator.py"]
     assert blast["rollback_target_sha"] == good_sha
 
-    # 4. Integrity check: wrong SHA must be blocked before touching prod
+    # 4. Integrity & approval gates: missing token or wrong SHA blocked before touching prod
+    with pytest.raises(ApprovalRequiredError):
+        await apply_verified_hotfix(
+            service="payment-service",
+            patch_diff=patch_diff,
+            repro_test_code=repro_code,
+            patch_sha256=blast["patch_sha256"],
+            incident_id="ALT-PAY-500-0302",
+            verification_summary="missing approval token",
+        )
+
     with pytest.raises(ValueError, match="Patch integrity mismatch"):
-        apply_verified_hotfix(
+        await apply_verified_hotfix(
             service="payment-service",
             patch_diff=patch_diff,
             repro_test_code=repro_code,
@@ -144,7 +162,7 @@ def test_b2b_tax_exempt_invoice_does_not_divide_by_zero():
             verification_summary="should fail",
         )
 
-    # 5. Integrity check: broken patch that fails pytest must be blocked
+    # 5. Integrity check: broken patch that fails pytest must be blocked (even with approval token)
     broken_src = original_src.replace(
         "effective_tax_share = round(tax_amount / taxable_subtotal, 4)",
         "effective_tax_share = 999.0\n    taxable_subtotal = -1.0\n    total_due = -1.0\n    raise RuntimeError('broken')",
@@ -153,40 +171,83 @@ def test_b2b_tax_exempt_invoice_does_not_divide_by_zero():
     bad_diff = subprocess.run(
         ["git", "diff", "src/"], cwd=sandbox_repo, capture_output=True, text=True, check=True
     ).stdout
+    bad_sha = compute_patch_sha256(bad_diff)
+    bad_token, _ = signer.mint(
+        approval_id="test-bad",
+        incident_id="ALT-PAY-500-0302",
+        run_id="run-bad",
+        action="apply_verified_hotfix",
+        service="payment-service",
+        approved_by="sre-lead",
+        patch_sha256=bad_sha,
+    )
     with pytest.raises(RuntimeError, match="pytest gate FAILED"):
-        apply_verified_hotfix(
+        await apply_verified_hotfix(
             service="payment-service",
             patch_diff=bad_diff,
             repro_test_code=repro_code,
-            patch_sha256=compute_patch_sha256(bad_diff),
+            patch_sha256=bad_sha,
             incident_id="ALT-PAY-500-0302",
             verification_summary="broken patch",
+            approval_token=bad_token,
         )
 
-    # 6. Apply valid verified hotfix -> prod becomes HEALTHY
+    # 6. Apply valid verified hotfix with minted approval token -> prod becomes HEALTHY
+    good_token, _ = signer.mint(
+        approval_id="test-good-hotfix",
+        incident_id="ALT-PAY-500-0302",
+        run_id="run-good",
+        action="apply_verified_hotfix",
+        service="payment-service",
+        approved_by="sre-lead",
+        patch_sha256=blast["patch_sha256"],
+    )
     apply_res = json.loads(
-        apply_verified_hotfix(
+        await apply_verified_hotfix(
             service="payment-service",
             patch_diff=patch_diff,
             repro_test_code=repro_code,
             patch_sha256=blast["patch_sha256"],
             incident_id="ALT-PAY-500-0302",
-            verification_summary="7/7 pytest passed",
+            verification_summary="pytest passed",
+            approval_token=good_token,
         )
     )
     assert apply_res["ok"] is True
     assert apply_res["post_deploy_health"] == "HEALTHY"
     assert json.loads(get_service_health("payment-service"))["status"] == "HEALTHY"
 
-    # 7. Reset & test rollback path
+    # Replaying consumed approval token must be rejected
+    with pytest.raises(ApprovalRequiredError, match="consumed"):
+        await apply_verified_hotfix(
+            service="payment-service",
+            patch_diff=patch_diff,
+            repro_test_code=repro_code,
+            patch_sha256=blast["patch_sha256"],
+            incident_id="ALT-PAY-500-0302",
+            verification_summary="replay attempt",
+            approval_token=good_token,
+        )
+
+    # 7. Reset & test rollback path with minted approval token
     init_demo_repo(reset=True)
     assert json.loads(get_service_health("payment-service"))["status"] == "DEGRADED"
+    rb_token, _ = signer.mint(
+        approval_id="test-good-rb",
+        incident_id="ALT-PAY-500-0302",
+        run_id="run-rb",
+        action="execute_service_rollback",
+        service="payment-service",
+        approved_by="sre-lead",
+        target_commit=good_sha,
+    )
     rb_res = json.loads(
-        execute_service_rollback(
+        await execute_service_rollback(
             service="payment-service",
             target_commit=good_sha,
             reason="Operator rejected hotfix during peak traffic",
             incident_id="ALT-PAY-500-0302",
+            approval_token=rb_token,
         )
     )
     assert rb_res["ok"] is True
@@ -199,9 +260,10 @@ async def test_streamable_http_mcp_servers_live() -> None:
     init_demo_repo(reset=True)
     obs_port = _free_port()
     git_port = _free_port()
+    cfg = Settings(aegisops_env="test")
 
-    obs_server = uvicorn.Server(uvicorn.Config(create_obs_app(), host="127.0.0.1", port=obs_port, log_level="error"))
-    git_server = uvicorn.Server(uvicorn.Config(create_git_app(), host="127.0.0.1", port=git_port, log_level="error"))
+    obs_server = uvicorn.Server(uvicorn.Config(create_obs_app(cfg), host="127.0.0.1", port=obs_port, log_level="error"))
+    git_server = uvicorn.Server(uvicorn.Config(create_git_app(cfg), host="127.0.0.1", port=git_port, log_level="error"))
 
     t_obs = threading.Thread(target=obs_server.run, daemon=True)
     t_git = threading.Thread(target=git_server.run, daemon=True)
@@ -214,24 +276,46 @@ async def test_streamable_http_mcp_servers_live() -> None:
                 break
             time.sleep(0.1)
 
-        async with streamable_http_client(f"http://127.0.0.1:{obs_port}/mcp") as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                tools_res = await session.list_tools()
-                names = {t.name for t in tools_res.tools}
-                assert {"list_active_alerts", "query_live_metrics", "get_log_archive_info", "get_rotated_log_archive", "get_service_health"} <= names
-                res = await session.call_tool("get_service_health", {"service": "payment-service"})
-                payload = json.loads(res.content[0].text)
-                assert payload["status"] == "DEGRADED"
+        async with httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {cfg.resolved_mcp_token()}"}
+        ) as obs_http_client:
+            async with streamable_http_client(
+                f"http://127.0.0.1:{obs_port}/mcp",
+                http_client=obs_http_client,
+            ) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools_res = await session.list_tools()
+                    names = {t.name for t in tools_res.tools}
+                    assert {
+                        "list_active_alerts",
+                        "query_live_metrics",
+                        "get_log_archive_info",
+                        "get_rotated_log_archive",
+                        "get_service_health",
+                        "search_incident_memory",
+                        "save_incident_memory",
+                    } <= names
+                    res = await session.call_tool("get_service_health", {"service": "payment-service"})
+                    payload = json.loads(res.content[0].text)
+                    assert payload["status"] == "DEGRADED"
 
-        async with streamable_http_client(f"http://127.0.0.1:{git_port}/mcp") as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                tools_res = await session.list_tools()
-                by_name = {t.name: t for t in tools_res.tools}
-                assert by_name["apply_verified_hotfix"].annotations.destructive_hint is True
-                assert by_name["execute_service_rollback"].annotations.destructive_hint is True
-                assert by_name["git_recent_commits"].annotations.read_only_hint is True
+        async with httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {cfg.resolved_mcp_token()}"}
+        ) as git_http_client:
+            async with streamable_http_client(
+                f"http://127.0.0.1:{git_port}/mcp",
+                http_client=git_http_client,
+            ) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools_res = await session.list_tools()
+                    by_name = {t.name: t for t in tools_res.tools}
+                    assert "get_service_health" in by_name
+                    assert by_name["get_service_health"].annotations.read_only_hint is True
+                    assert by_name["apply_verified_hotfix"].annotations.destructive_hint is True
+                    assert by_name["execute_service_rollback"].annotations.destructive_hint is True
+                    assert by_name["git_recent_commits"].annotations.read_only_hint is True
     finally:
         obs_server.should_exit = True
         git_server.should_exit = True
