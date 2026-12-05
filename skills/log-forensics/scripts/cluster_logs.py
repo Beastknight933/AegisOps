@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import sys
 
+MAX_LOG_BYTES = 50 * 1024 * 1024
+
 CORR_RE = re.compile(r"corr=([A-Za-z0-9_-]+)")
 PATH_RE = re.compile(r"\s(?:POST|GET|PUT|DELETE)\s+([^\s]+)\s+(\d{3})")
 FILE_RE = re.compile(r'File "([^"]+)", line (\d+), in ([A-Za-z0-9_]+)')
@@ -17,6 +19,12 @@ EXC_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)):\s*(.+)$")
 
 def summarize_log_file(log_path: Path) -> dict[str, object]:
     """Parse large log files (JSON-wrapped MCP output or plain text) into compact clusters."""
+    if log_path.is_symlink():
+        raise ValueError(f"Symlink log path rejected: {log_path}")
+    if not log_path.is_file():
+        raise FileNotFoundError(f"Log file not found: {log_path}")
+    if log_path.stat().st_size > MAX_LOG_BYTES:
+        raise ValueError(f"Log file exceeds {MAX_LOG_BYTES} bytes limit")
     raw = log_path.read_text(encoding="utf-8", errors="replace")
 
     # Handle TrueForge large-tool-response wrapping (JSON envelope or plain text)
@@ -43,6 +51,8 @@ def summarize_log_file(log_path: Path) -> dict[str, object]:
     frames: Counter[str] = Counter()
     corr_ids: list[str] = []
     seen_corr: set[str] = set()
+    fallback_corr_ids: list[str] = []
+    seen_fallback: set[str] = set()
     sample_error_line = ""
 
     for line in lines:
@@ -73,6 +83,12 @@ def summarize_log_file(log_path: Path) -> dict[str, object]:
             if cid.startswith("corr-b2b") and cid not in seen_corr and len(corr_ids) < 5:
                 seen_corr.add(cid)
                 corr_ids.append(cid)
+            elif cid not in seen_fallback and len(fallback_corr_ids) < 5:
+                seen_fallback.add(cid)
+                fallback_corr_ids.append(cid)
+
+    if not corr_ids:
+        corr_ids = fallback_corr_ids
 
     return {
         "total_lines": len(lines),

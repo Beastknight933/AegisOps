@@ -333,13 +333,16 @@ class LocalZepStore:
 
 
 def create_app(db_path: Path | None = None) -> FastAPI:
+    from aegisops.core.config import get_settings
+
     store = LocalZepStore(db_path=db_path)
     app = FastAPI(title="AegisOps Local Zep v4 Memory Server")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=get_settings().allowed_origins_list,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     @app.get("/healthz")

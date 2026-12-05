@@ -65,10 +65,10 @@ def generate_rotated_logs(
             )
             lines.append(f"{ts} ERROR corr={corr_id} Traceback (most recent call last):")
             lines.append(
-                f'{ts} ERROR corr={corr_id}   File "src/payment_service/invoice_api.py", line 18, in handle_calculate_tax'
+                f'{ts} ERROR corr={corr_id}   File "src/payment_service/invoice_api.py", line 29, in handle_calculate_tax'
             )
             lines.append(
-                f'{ts} ERROR corr={corr_id}   File "src/payment_service/tax_calculator.py", line 49, in calculate_invoice_tax'
+                f'{ts} ERROR corr={corr_id}   File "src/payment_service/tax_calculator.py", line 48, in calculate_invoice_tax'
             )
             lines.append(
                 f"{ts} ERROR corr={corr_id} ZeroDivisionError: float division by zero (taxable_subtotal=0.0, is_tax_exempt=True)"

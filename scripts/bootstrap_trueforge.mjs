@@ -241,17 +241,25 @@ async function configureMcpServers() {
       description: 'Git commit forensics, portable repo bundle export, deterministic blast-radius analysis, and human-gated hotfix/rollback.',
     },
   ];
+  const mcpToken = process.env.MCP_SERVICE_TOKEN || process.env.AEGISOPS_MCP_SERVICE_SECRET || '';
   for (const s of servers) {
+    const manifest = {
+      type: 'remote',
+      name: s.name,
+      url: s.url,
+      description: s.description,
+      ...(mcpToken
+        ? {
+            auth: {
+              type: 'header',
+              headers: { Authorization: `Bearer ${mcpToken}` },
+            },
+          }
+        : {}),
+    };
     const r = await apiFetch('/api/v1/settings/mcp-servers', {
       method: 'PUT',
-      body: JSON.stringify({
-        manifest: {
-          type: 'remote',
-          name: s.name,
-          url: s.url,
-          description: s.description,
-        },
-      }),
+      body: JSON.stringify({ manifest }),
     });
     if (!r.ok) {
       throw new Error(`Failed registering MCP server ${s.name} (${r.status}): ${JSON.stringify(r.data)}`);
